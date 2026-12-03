@@ -220,6 +220,56 @@ export function ProjectDashboard() {
     }
   };
 
+  const renderActionMenu = (item: CloudProjectMeta, role: string) => (
+    <div
+      className="relative shrink-0"
+      onClick={(e) => e.stopPropagation()}
+    >
+      <button
+        type="button"
+        disabled={busyId === item.id}
+        onClick={() =>
+          setMenuOpenId((cur) => (cur === item.id ? null : item.id))
+        }
+        className="w-8 h-8 rounded-full hover:bg-black/5 grid place-items-center text-[var(--muted)]"
+        aria-label="More options"
+      >
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
+          <circle cx="12" cy="5" r="1.8" />
+          <circle cx="12" cy="12" r="1.8" />
+          <circle cx="12" cy="19" r="1.8" />
+        </svg>
+      </button>
+      {menuOpenId === item.id && (
+        <div className="absolute right-0 top-[calc(100%+4px)] w-44 bg-white rounded-xl shadow-xl border border-[var(--line)] p-1.5 z-50">
+          <button
+            type="button"
+            onClick={() => void handleDuplicate(item)}
+            className="w-full text-left px-3 py-1.5 rounded-lg text-[12.5px] font-semibold hover:bg-[var(--brand-50)]"
+          >
+            {lang === "en" ? "Duplicate" : "Duplikat"}
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleCopyLink(item.id)}
+            className="w-full text-left px-3 py-1.5 rounded-lg text-[12.5px] font-semibold hover:bg-[var(--brand-50)]"
+          >
+            {lang === "en" ? "Copy link" : "Salin link"}
+          </button>
+          {role === "owner" && (
+            <button
+              type="button"
+              onClick={() => void handleDelete(item.id)}
+              className="w-full text-left px-3 py-1.5 rounded-lg text-[12.5px] font-semibold text-[#C62828] hover:bg-[#FDECEC]"
+            >
+              {lang === "en" ? "Delete" : "Hapus"}
+            </button>
+          )}
+        </div>
+      )}
+    </div>
+  );
+
   return (
     <div
       className="h-screen overflow-y-auto flex flex-col bg-white text-[var(--ink)]"
@@ -478,13 +528,16 @@ export function ProjectDashboard() {
                                 alt=""
                                 className="w-7 h-7 rounded-lg object-contain bg-[var(--brand-50)] p-0.5"
                               />
-                              <span className="text-[10.5px] font-bold uppercase px-2 py-0.5 rounded-full bg-[#F3F4F6] text-[var(--ink-2)]">
-                                {role === "owner"
-                                  ? lang === "en"
-                                    ? "Owner"
-                                    : "Milik saya"
-                                  : role}
-                              </span>
+                              <div className="flex items-center gap-1">
+                                <span className="text-[10.5px] font-bold uppercase px-2 py-0.5 rounded-full bg-[#F3F4F6] text-[var(--ink-2)]">
+                                  {role === "owner"
+                                    ? lang === "en"
+                                      ? "Owner"
+                                      : "Milik saya"
+                                    : role}
+                                </span>
+                                {renderActionMenu(item, role)}
+                              </div>
                             </div>
                             <div className="font-bold text-[13.5px] text-[var(--ink)] truncate">
                               {item.name}
@@ -552,55 +605,7 @@ export function ProjectDashboard() {
                               )}
                             </div>
 
-                            <div
-                              className="relative shrink-0"
-                              onClick={(e) => e.stopPropagation()}
-                            >
-                              <button
-                                type="button"
-                                disabled={busyId === item.id}
-                                onClick={() =>
-                                  setMenuOpenId((cur) =>
-                                    cur === item.id ? null : item.id
-                                  )
-                                }
-                                className="w-8 h-8 rounded-full hover:bg-black/5 grid place-items-center text-[var(--muted)]"
-                                aria-label="More options"
-                              >
-                                <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
-                                  <circle cx="12" cy="5" r="1.8" />
-                                  <circle cx="12" cy="12" r="1.8" />
-                                  <circle cx="12" cy="19" r="1.8" />
-                                </svg>
-                              </button>
-                              {menuOpenId === item.id && (
-                                <div className="absolute right-0 top-[calc(100%+4px)] w-44 bg-white rounded-xl shadow-xl border border-[var(--line)] p-1.5 z-50">
-                                  <button
-                                    type="button"
-                                    onClick={() => void handleDuplicate(item)}
-                                    className="w-full text-left px-3 py-1.5 rounded-lg text-[12.5px] font-semibold hover:bg-[var(--brand-50)]"
-                                  >
-                                    {lang === "en" ? "Duplicate" : "Duplikat"}
-                                  </button>
-                                  <button
-                                    type="button"
-                                    onClick={() => void handleCopyLink(item.id)}
-                                    className="w-full text-left px-3 py-1.5 rounded-lg text-[12.5px] font-semibold hover:bg-[var(--brand-50)]"
-                                  >
-                                    {lang === "en" ? "Copy link" : "Salin link"}
-                                  </button>
-                                  {role === "owner" && (
-                                    <button
-                                      type="button"
-                                      onClick={() => void handleDelete(item.id)}
-                                      className="w-full text-left px-3 py-1.5 rounded-lg text-[12.5px] font-semibold text-[#C62828] hover:bg-[#FDECEC]"
-                                    >
-                                      {lang === "en" ? "Delete" : "Hapus"}
-                                    </button>
-                                  )}
-                                </div>
-                              )}
-                            </div>
+                            {renderActionMenu(item, role)}
                           </div>
                         );
                       })}

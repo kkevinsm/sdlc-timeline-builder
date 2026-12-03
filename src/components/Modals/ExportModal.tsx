@@ -7,6 +7,7 @@ import { buildTimelineModel } from "@/engine/layoutModel";
 import { exportProjectToCsv } from "@/export/csvExporter";
 import { exportTimelineToPdf, exportTimelineToPng } from "@/export/pngExporter";
 import { exportProjectToPptx } from "@/export/pptxExporter";
+import { exportProjectToXlsx } from "@/export/xlsxExporter";
 import { useTimeline } from "@/store/useTimelineStore";
 import type { SlideStyleId } from "@/types/timeline";
 
@@ -173,6 +174,44 @@ function ExportModalInner() {
         ? "CSV (Excel) downloaded!"
         : "File CSV (Excel) berhasil diunduh!"
     );
+  };
+
+  const handleExportXlsx = async () => {
+    setBusy(true);
+    try {
+      const safeName = (project.name || activePage.title || "timeline")
+        .toLowerCase()
+        .replace(/[^a-z0-9-_]+/g, "-");
+      await exportProjectToXlsx(
+        project,
+        {
+          lang: expLang,
+          showDuration,
+          showStatus,
+          showOwner,
+          showDeps,
+          pageIds:
+            selectedPageIds.length > 0
+              ? selectedPageIds
+              : project.pages.map((p) => p.id),
+        },
+        `${safeName}.xlsx`
+      );
+      showNotice(
+        lang === "en"
+          ? "Excel (.xlsx) downloaded!"
+          : "File Excel (.xlsx) berhasil diunduh!"
+      );
+    } catch (err) {
+      console.error(err);
+      showNotice(
+        lang === "en"
+          ? "Failed to generate Excel file."
+          : "Gagal membuat file Excel."
+      );
+    } finally {
+      setBusy(false);
+    }
   };
 
   return (
@@ -343,9 +382,18 @@ function ExportModalInner() {
               <Icon name="present" />
               <span>PDF</span>
             </button>
+            <button
+              type="button"
+              className="btn"
+              disabled={busy}
+              onClick={handleExportXlsx}
+            >
+              <Icon name="download" />
+              <span>Excel (.xlsx)</span>
+            </button>
             <button type="button" className="btn" onClick={handleExportCsv}>
               <Icon name="download" />
-              <span>CSV (Excel)</span>
+              <span>CSV</span>
             </button>
           </div>
 
