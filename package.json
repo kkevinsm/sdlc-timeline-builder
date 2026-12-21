@@ -11,7 +11,7 @@
     "build": "next build --webpack",
     "start": "next start",
     "lint": "eslint",
-    "test": "node --import ./scripts/register-alias.mjs --test src/engine/*.test.ts"
+    "test": "node --import ./scripts/register-alias.mjs --test src/engine/*.test.ts src/export/*.test.ts"
   },
   "browserslist": [
     "> 0.5%",

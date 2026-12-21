@@ -1,4 +1,5 @@
 import ExcelJS from "exceljs";
+import { ID_HOLIDAY_PRESETS } from "@/constants/holidays";
 import { translate } from "@/constants/i18n";
 import { fmtISO, formatRangeLabel } from "@/engine/calendar";
 import { buildTimelineModel, type TaskItem } from "@/engine/layoutModel";
@@ -30,12 +31,110 @@ const THIN_BORDER: Partial<ExcelJS.Borders> = {
   right: { style: "thin", color: { argb: "FFE2E8F0" } },
 };
 
+function colLetter(colNumber: number): string {
+  let n = colNumber;
+  let out = "";
+  while (n > 0) {
+    const rem = (n - 1) % 26;
+    out = String.fromCharCode(65 + rem) + out;
+    n = Math.floor((n - 1) / 26);
+  }
+  return out;
+}
+
+function toExcelDate(d: Date): Date {
+  return new Date(Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()));
+}
+
+function isoToExcelDate(iso: string): Date {
+  const [y, m, d] = iso.split("-").map(Number);
+  return new Date(Date.UTC(y, (m || 1) - 1, d || 1));
+}
+
+function isStandardMonFri(workDays: number[]): boolean {
+  if (workDays.length !== 5) return false;
+  const set = new Set(workDays);
+  return set.has(1) && set.has(2) && set.has(3) && set.has(4) && set.has(5);
+}
+
+/**
+ * Builds Excel 7-char weekend mask (Mon..Sun, '1'=off, '0'=workday) for WORKDAY.INTL.
+ */
+function excelWeekendMask(workDays: number[]): string {
+  const set = new Set(workDays);
+  // Excel mask order: Mon(1), Tue(2), Wed(3), Thu(4), Fri(5), Sat(6), Sun(0)
+  return [1, 2, 3, 4, 5, 6, 0].map((wd) => (set.has(wd) ? "0" : "1")).join("");
+}
+
+function workdayExpr(
+  baseDateExpr: string,
+  daysExpr: string,
+  holidayRange: string,
+  workDays: number[]
+): string {
+  if (isStandardMonFri(workDays)) {
+    return `WORKDAY(${baseDateExpr},${daysExpr},${holidayRange})`;
+  }
+  return `WORKDAY.INTL(${baseDateExpr},${daysExpr},"${excelWeekendMask(workDays)}",${holidayRange})`;
+}
+
+function networkdaysExpr(
+  startExpr: string,
+  endExpr: string,
+  holidayRange: string,
+  workDays: number[]
+): string {
+  if (isStandardMonFri(workDays)) {
+    return `NETWORKDAYS(${startExpr},${endExpr},${holidayRange})`;
+  }
+  return `NETWORKDAYS.INTL(${startExpr},${endExpr},"${excelWeekendMask(workDays)}",${holidayRange})`;
+}
+
+function isWorkdayDate(
+  d: Date,
+  workDaysSet: Set<number>,
+  holidaySet: Set<string>
+): boolean {
+  if (!workDaysSet.has(d.getDay())) return false;
+  return !holidaySet.has(fmtISO(d));
+}
+
+/**
+ * Counts signed working-day steps from `fromDate` to `toDate` so that
+ * WORKDAY(fromDate, steps, holidays) reproduces `toDate`.
+ */
+function workingDaySteps(
+  fromDate: Date,
+  toDate: Date,
+  workDaysSet: Set<number>,
+  holidaySet: Set<string>
+): number {
+  const a = new Date(fromDate.getFullYear(), fromDate.getMonth(), fromDate.getDate());
+  const b = new Date(toDate.getFullYear(), toDate.getMonth(), toDate.getDate());
+  const diffMs = b.getTime() - a.getTime();
+  if (diffMs === 0) return 0;
+
+  const dir = diffMs > 0 ? 1 : -1;
+  let steps = 0;
+  const cur = new Date(a);
+  let guard = 0;
+  while (cur.getTime() !== b.getTime() && guard < 1500) {
+    cur.setDate(cur.getDate() + dir);
+    if (isWorkdayDate(cur, workDaysSet, holidaySet)) {
+      steps += dir;
+    }
+    guard++;
+  }
+  return steps;
+}
+
 function uniqueSheetName(raw: string, used: Set<string>): string {
-  const cleaned = (raw || "Timeline")
-    .replace(/[\\/*?:[\]]/g, " ")
-    .replace(/\s+/g, " ")
-    .trim()
-    .slice(0, 31) || "Timeline";
+  const cleaned =
+    (raw || "Timeline")
+      .replace(/[\\/*?:[\]]/g, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 31) || "Timeline";
 
   if (!used.has(cleaned)) {
     used.add(cleaned);
@@ -52,17 +151,6 @@ function uniqueSheetName(raw: string, used: Set<string>): string {
   return `Sheet_${used.size + 1}`;
 }
 
-function colCoveredRange(
-  u0: number | undefined,
-  u1: number | undefined,
-  totalCols: number
-): [number, number] | null {
-  if (u0 == null || u1 == null || totalCols <= 0) return null;
-  const start = Math.max(0, Math.min(totalCols - 1, Math.floor(u0)));
-  const end = Math.max(start, Math.min(totalCols - 1, Math.ceil(u1) - 1));
-  return [start, end];
-}
-
 function formatDeps(
   item: TaskItem,
   byIdName: Map<string, string>
@@ -72,61 +160,160 @@ function formatDeps(
     .join("; ");
 }
 
-/**
- * Exports selected pages to a formatted Excel (.xlsx) workbook with:
- * 1) A visual Gantt timeline table sheet per selected page (merged month headers,
- *    colored bar cells, milestones, status badges, and frozen panes).
- * 2) A native Excel Table sheet ("Data Tabel" / "Task Table") for filtering/pivoting.
- */
-export async function exportProjectToXlsx(
+interface MergedHoliday {
+  date: string;
+  name: string;
+  kind: string;
+}
+
+function collectMergedHolidays(
   project: ProjectData,
-  opts: XlsxExportOptions,
-  fileName = "timeline.xlsx"
-): Promise<void> {
-  const { lang, showDuration, showStatus, showOwner, showDeps, pageIds } = opts;
+  pages: ProjectData["pages"],
+  lang: LangCode
+): MergedHoliday[] {
+  const byDate = new Map<string, MergedHoliday>();
+
+  // Always include official Indonesian national holidays & cuti bersama for 2026 & 2027
+  for (const h of ID_HOLIDAY_PRESETS) {
+    byDate.set(h.d, {
+      date: h.d,
+      name: h.n,
+      kind:
+        h.k === "nasional"
+          ? lang === "en"
+            ? "National Holiday"
+            : "Libur Nasional"
+          : lang === "en"
+            ? "Joint Leave"
+            : "Cuti Bersama",
+    });
+  }
+
+  // Merge custom holidays configured on exported pages
+  for (const page of pages) {
+    for (const h of page.holidays || []) {
+      if (!h.date || !/^\d{4}-\d{2}-\d{2}$/.test(h.date)) continue;
+      if (!byDate.has(h.date)) {
+        byDate.set(h.date, {
+          date: h.date,
+          name: h.name || (lang === "en" ? "Custom Holiday" : "Libur Tambahan"),
+          kind: lang === "en" ? "Custom" : "Kustom",
+        });
+      }
+    }
+  }
+
+  return Array.from(byDate.values()).sort((a, b) =>
+    a.date.localeCompare(b.date)
+  );
+}
+
+/**
+ * Builds an interactive ExcelJS Workbook where:
+ * - Sheet "Hari Libur" / "Holidays" stores official 2026–2027 Indonesian holidays + custom holidays.
+ * - Each timeline sheet uses live WORKDAY / NETWORKDAYS formulas so editing Start Date or Duration (HK)
+ *   automatically recalculates End Date, cascades dependent/subsequent tasks below, and skips weekends & holidays.
+ * - Start Date cells enforce workday-only Data Validation (rejects weekends & 2026–2027 holidays).
+ * - Gantt chart bars update dynamically via Conditional Formatting referencing hidden column date bounds.
+ */
+export function buildProjectXlsxWorkbook(
+  project: ProjectData,
+  opts: XlsxExportOptions
+): ExcelJS.Workbook {
+  const { lang, showStatus, showOwner, showDeps, pageIds } = opts;
   const targetPages = project.pages.filter((p) => pageIds.includes(p.id));
   const pages = targetPages.length > 0 ? targetPages : project.pages;
 
   const workbook = new ExcelJS.Workbook();
   workbook.creator = "Timeline Builder Online";
   workbook.created = new Date();
+  workbook.calcProperties.fullCalcOnLoad = true;
 
   const usedNames = new Set<string>();
-  const allTableRows: (string | number)[][] = [];
 
+  // 1. Holidays sheet (2026 & 2027 Indonesian national holidays + custom holidays)
+  const holidaySheetName = uniqueSheetName(
+    lang === "en" ? "Holidays 2026-2027" : "Hari Libur 2026-2027",
+    usedNames
+  );
+  const holidays = collectMergedHolidays(project, pages, lang);
+  const holidaySet = new Set(holidays.map((h) => h.date));
+  const hs = workbook.addWorksheet(holidaySheetName);
+  hs.getColumn(1).width = 14;
+  hs.getColumn(2).width = 42;
+  hs.getColumn(3).width = 18;
+
+  const hHeader = hs.addRow(
+    lang === "en"
+      ? ["Date", "Holiday Name", "Category"]
+      : ["Tanggal", "Nama Hari Libur", "Kategori"]
+  );
+  hHeader.height = 20;
+  hHeader.eachCell((cell) => {
+    cell.fill = {
+      type: "pattern",
+      pattern: "solid",
+      fgColor: { argb: "FF7C2D12" },
+    };
+    cell.font = {
+      name: "Calibri",
+      size: 10,
+      bold: true,
+      color: { argb: "FFFFFFFF" },
+    };
+    cell.alignment = { vertical: "middle", horizontal: "center" };
+    cell.border = THIN_BORDER;
+  });
+
+  for (const h of holidays) {
+    const row = hs.addRow([isoToExcelDate(h.date), h.name, h.kind]);
+    row.getCell(1).numFmt = "yyyy-mm-dd";
+    row.getCell(1).alignment = { horizontal: "center", vertical: "middle" };
+    row.eachCell((cell) => {
+      cell.font = { name: "Calibri", size: 9.5, color: { argb: "FF1E293B" } };
+      cell.border = THIN_BORDER;
+    });
+  }
+
+  const lastHolidayRow = Math.max(2, holidays.length + 1);
+  const holidayRange = `'${holidaySheetName}'!$A$2:$A$${lastHolidayRow}`;
+
+  const allTableRows: (string | number | Date)[][] = [];
+
+  // 2. Per-page interactive Gantt Chart sheets
   for (const page of pages) {
     const model = buildTimelineModel(page, project.mode, lang);
     const byIdName = new Map(page.rows.map((r) => [r.id, r.name]));
+    const workDays =
+      page.workDays && page.workDays.length > 0
+        ? page.workDays
+        : [1, 2, 3, 4, 5];
+    const workDaysSet = new Set(workDays);
+
     const sheetName = uniqueSheetName(page.name || page.title, usedNames);
     const ws = workbook.addWorksheet(sheetName, {
       views: [{ showGridLines: true }],
     });
 
-    // Build metadata column definitions
+    // Always include Start, End, and HK (WD) so live WORKDAY & cascade formulas work transparently
     const metaCols: { key: string; header: string; width: number }[] = [
-      { key: "task", header: lang === "en" ? "Group / Task" : "Grup / Task", width: 34 },
+      {
+        key: "task",
+        header: lang === "en" ? "Group / Task" : "Grup / Task",
+        width: 34,
+      },
     ];
     if (showOwner) {
       metaCols.push({ key: "owner", header: "PIC", width: 16 });
     }
     metaCols.push(
-      { key: "start", header: lang === "en" ? "Start" : "Mulai", width: 12 },
-      { key: "end", header: lang === "en" ? "End" : "Selesai", width: 12 }
+      { key: "start", header: lang === "en" ? "Start" : "Mulai", width: 13 },
+      { key: "end", header: lang === "en" ? "End" : "Selesai", width: 13 },
+      { key: "hk", header: lang === "en" ? "WD" : "HK", width: 8 },
+      { key: "prog", header: "Progress", width: 10 }
     );
-    if (showDuration) {
-      metaCols.push({
-        key: "hk",
-        header: lang === "en" ? "WD" : "HK",
-        width: 7,
-      });
-    }
-    metaCols.push({
-      key: "prog",
-      header: "Progress",
-      width: 10,
-    });
     if (showStatus) {
-      metaCols.push({ key: "status", header: "Status", width: 16 });
+      metaCols.push({ key: "status", header: "Status", width: 17 });
     }
     if (showDeps) {
       metaCols.push({
@@ -136,13 +323,22 @@ export async function exportProjectToXlsx(
       });
     }
 
+    const colIdxByKey = new Map<string, number>();
+    metaCols.forEach((c, idx) => {
+      colIdxByKey.set(c.key, idx + 1);
+      ws.getColumn(idx + 1).width = c.width;
+    });
+
     const metaCount = metaCols.length;
     const totalCols = metaCount + model.cols.length;
 
-    // Set column widths
-    metaCols.forEach((c, idx) => {
-      ws.getColumn(idx + 1).width = c.width;
-    });
+    const startColL = colLetter(colIdxByKey.get("start")!);
+    const endColL = colLetter(colIdxByKey.get("end")!);
+    const hkColL = colLetter(colIdxByKey.get("hk")!);
+    const progColL = colLetter(colIdxByKey.get("prog")!);
+    const statusColIdx = colIdxByKey.get("status");
+    const statusColL = statusColIdx ? colLetter(statusColIdx) : null;
+
     for (let i = 0; i < model.cols.length; i++) {
       ws.getColumn(metaCount + i + 1).width =
         project.mode === "day" || project.mode === "3day" ? 4.5 : 5.2;
@@ -160,32 +356,47 @@ export async function exportProjectToXlsx(
       color: { argb: "FF7C2D12" },
     };
     if (totalCols > 1) {
-      ws.mergeCells(1, 1, 1, Math.min(totalCols, metaCount + 4));
+      ws.mergeCells(1, 1, 1, Math.min(totalCols, metaCount + 6));
     }
 
-    // Row 2: Subtitle + Target
-    const subParts = [page.subtitle, page.tgt].filter(Boolean);
+    // Row 2: Subtitle + Interactive formula hint
+    const subParts = [
+      page.subtitle,
+      page.tgt,
+      lang === "en"
+        ? "Dynamic Gantt: edit Start or WD (auto-skips weekends & 2026–2027 national holidays)"
+        : "Gantt Dinamis: ubah Mulai atau HK (otomatis melewati akhir pekan & libur nasional 2026–2027)",
+    ].filter(Boolean);
     const r2 = ws.getRow(2);
     r2.height = 18;
-    r2.getCell(1).value =
-      subParts.length > 0
-        ? subParts.join("  •  ")
-        : lang === "en"
-          ? "Generated by Timeline Builder Online"
-          : "Dibuat dengan Timeline Builder Online";
+    r2.getCell(1).value = subParts.join("  •  ");
     r2.getCell(1).font = {
       name: "Calibri",
-      size: 10,
+      size: 9.5,
       italic: true,
       color: { argb: "FF64748B" },
     };
     if (totalCols > 1) {
-      ws.mergeCells(2, 1, 2, Math.min(totalCols, metaCount + 4));
+      ws.mergeCells(2, 1, 2, Math.min(totalCols, metaCount + 8));
     }
 
-    // Row 4 & 5: Header rows
-    const headerRowMonth = ws.getRow(4);
-    const headerRowCol = ws.getRow(5);
+    // Row 3 & Row 4 (HIDDEN): Exact column Start Date (ds) and End Date (de) for live Conditional Formatting
+    const colStartDateRow = ws.getRow(3);
+    const colEndDateRow = ws.getRow(4);
+    colStartDateRow.hidden = true;
+    colEndDateRow.hidden = true;
+    model.cols.forEach((col, i) => {
+      const c1 = colStartDateRow.getCell(metaCount + i + 1);
+      const c2 = colEndDateRow.getCell(metaCount + i + 1);
+      c1.value = toExcelDate(col.ds);
+      c1.numFmt = "yyyy-mm-dd";
+      c2.value = toExcelDate(col.de);
+      c2.numFmt = "yyyy-mm-dd";
+    });
+
+    // Row 5 & 6: Visible Month & Column headers
+    const headerRowMonth = ws.getRow(5);
+    const headerRowCol = ws.getRow(6);
     headerRowMonth.height = 20;
     headerRowCol.height = 20;
 
@@ -194,7 +405,7 @@ export async function exportProjectToXlsx(
       const topCell = headerRowMonth.getCell(colNum);
       const botCell = headerRowCol.getCell(colNum);
       topCell.value = mc.header;
-      ws.mergeCells(4, colNum, 5, colNum);
+      ws.mergeCells(5, colNum, 6, colNum);
       for (const cell of [topCell, botCell]) {
         cell.fill = {
           type: "pattern",
@@ -215,14 +426,14 @@ export async function exportProjectToXlsx(
       }
     });
 
-    // Month Group merged headers (Row 4)
+    // Month Group merged headers (Row 5)
     for (const mg of model.monthGroups) {
       const startCol = metaCount + mg.i0 + 1;
       const endCol = metaCount + mg.i0 + mg.n;
       const cell = headerRowMonth.getCell(startCol);
       cell.value = mg.label;
       if (endCol > startCol) {
-        ws.mergeCells(4, startCol, 4, endCol);
+        ws.mergeCells(5, startCol, 5, endCol);
       }
       for (let c = startCol; c <= endCol; c++) {
         const mc = headerRowMonth.getCell(c);
@@ -242,10 +453,8 @@ export async function exportProjectToXlsx(
       }
     }
 
-    // Sub-column headers (Row 5)
-    const todayColIdx =
-      model.tu != null ? Math.floor(model.tu) : -1;
-
+    // Sub-column headers (Row 6)
+    const todayColIdx = model.tu != null ? Math.floor(model.tu) : -1;
     model.cols.forEach((col, i) => {
       const cell = headerRowCol.getCell(metaCount + i + 1);
       cell.value = col.label;
@@ -278,31 +487,72 @@ export async function exportProjectToXlsx(
       {
         state: "frozen",
         xSplit: metaCount,
-        ySplit: 5,
+        ySplit: 6,
         showGridLines: true,
       },
     ];
 
-    // Data rows starting at row 6
-    let rowCursor = 6;
-    for (const item of model.items) {
-      const r = ws.getRow(rowCursor);
+    // Pre-map each item's Excel row number so dependencies & group rollups can reference exact rows
+    const firstDataRow = 7;
+    const rowNumberById = new Map<string, number>();
+    const groupChildRows = new Map<string, number[]>();
+    let currentGroupId: string | null = null;
+
+    model.items.forEach((item, idx) => {
+      const rNum = firstDataRow + idx;
+      rowNumberById.set(item.row.id, rNum);
+      if (item.kind === "group") {
+        currentGroupId = item.row.id;
+        groupChildRows.set(currentGroupId, []);
+      } else if (currentGroupId) {
+        groupChildRows.get(currentGroupId)?.push(rNum);
+      }
+    });
+
+    let prevTaskMeta: { rowNum: number; sd: Date; ed: Date } | null = null;
+
+    // Data rows starting at row 7
+    model.items.forEach((item, idx) => {
+      const rNum = firstDataRow + idx;
+      const r = ws.getRow(rNum);
       r.height = item.kind === "group" ? 21 : 20;
 
       if (item.kind === "group") {
-        const colValues: Record<string, string | number> = {
-          task: item.row.name,
-          owner: "",
-          start: item.sd ? fmtISO(item.sd) : "",
-          end: item.ed ? fmtISO(item.ed) : "",
-          hk: "",
-          prog: item.prog != null ? `${item.prog}%` : "",
-          status: "",
-          deps: "",
-        };
-        metaCols.forEach((mc, idx) => {
-          const cell = r.getCell(idx + 1);
-          cell.value = colValues[mc.key] ?? "";
+        const childRows = groupChildRows.get(item.row.id) || [];
+        const firstChild = childRows[0];
+        const lastChild = childRows[childRows.length - 1];
+
+        metaCols.forEach((mc, cIdx) => {
+          const cell = r.getCell(cIdx + 1);
+          if (mc.key === "task") {
+            cell.value = item.row.name;
+          } else if (mc.key === "start" && firstChild && lastChild) {
+            cell.value = {
+              formula: `MIN(${startColL}${firstChild}:${startColL}${lastChild})`,
+              result: item.sd ? toExcelDate(item.sd) : undefined,
+            };
+            cell.numFmt = "yyyy-mm-dd";
+          } else if (mc.key === "end" && firstChild && lastChild) {
+            cell.value = {
+              formula: `MAX(${endColL}${firstChild}:${endColL}${lastChild})`,
+              result: item.ed ? toExcelDate(item.ed) : undefined,
+            };
+            cell.numFmt = "yyyy-mm-dd";
+          } else if (mc.key === "hk" && firstChild && lastChild) {
+            cell.value = {
+              formula: `IF(AND(ISNUMBER(${startColL}${rNum}),ISNUMBER(${endColL}${rNum})),${networkdaysExpr(`${startColL}${rNum}`, `${endColL}${rNum}`, holidayRange, workDays)},"")`,
+            };
+            cell.numFmt = "0";
+          } else if (mc.key === "prog" && firstChild && lastChild) {
+            cell.value = {
+              formula: `AVERAGE(${progColL}${firstChild}:${progColL}${lastChild})`,
+              result: item.prog != null ? item.prog / 100 : undefined,
+            };
+            cell.numFmt = "0%";
+          } else {
+            cell.value = "";
+          }
+
           cell.fill = {
             type: "pattern",
             pattern: "solid",
@@ -316,19 +566,18 @@ export async function exportProjectToXlsx(
           };
           cell.alignment = {
             vertical: "middle",
-            horizontal: idx === 0 ? "left" : "center",
+            horizontal: cIdx === 0 ? "left" : "center",
           };
           cell.border = THIN_BORDER;
         });
 
-        const grpRange = colCoveredRange(item.u0, item.u1, model.cols.length);
+        // Base grid cells for group row (Conditional Formatting paints the dynamic rollup bar)
         for (let i = 0; i < model.cols.length; i++) {
           const cell = r.getCell(metaCount + i + 1);
-          const inRange = grpRange && i >= grpRange[0] && i <= grpRange[1];
           cell.fill = {
             type: "pattern",
             pattern: "solid",
-            fgColor: { argb: inRange ? "FFCBD5E1" : "FFF1F5F9" },
+            fgColor: { argb: "FFF1F5F9" },
           };
           cell.border = THIN_BORDER;
         }
@@ -336,28 +585,155 @@ export async function exportProjectToXlsx(
         const depsStr = formatDeps(item, byIdName);
         const statusLabel = translate(lang, `st.${item.st}.label`);
         const stStyle = STATUS_STYLE[item.st];
-        const barArgb = `FF${stStyle.bar}`;
+        const hkVal = Math.max(1, item.hk || 1);
 
-        const colValues: Record<string, string | number> = {
-          task: `  ${item.ms ? "★ " : ""}${item.row.name}`,
-          owner: item.row.owner || "",
-          start: item.bd ? fmtISO(item.bd.sd) : "",
-          end: item.bd ? fmtISO(item.bd.ed) : "",
-          hk: item.hk,
-          prog: `${item.prog}%`,
-          status: statusLabel,
-          deps: depsStr,
-        };
+        // Compute dynamic Start Date formula (explicit deps first, then sequential cascade from previous task)
+        let startFormula: string | null = null;
+        if (item.bd) {
+          const depExprs: string[] = [];
+          for (const dep of item.row.deps || []) {
+            const pRow = rowNumberById.get(dep.id);
+            const pModel = model.byId.get(dep.id);
+            if (!pRow || !pModel || pModel.kind !== "task" || !pModel.bd) {
+              continue;
+            }
+            if (dep.type === "FS") {
+              const gap = Math.max(
+                1,
+                workingDaySteps(pModel.bd.ed, item.bd.sd, workDaysSet, holidaySet)
+              );
+              depExprs.push(
+                workdayExpr(`${endColL}${pRow}`, String(gap), holidayRange, workDays)
+              );
+            } else if (dep.type === "SS") {
+              const lag = workingDaySteps(
+                pModel.bd.sd,
+                item.bd.sd,
+                workDaysSet,
+                holidaySet
+              );
+              depExprs.push(
+                lag === 0
+                  ? `${startColL}${pRow}`
+                  : workdayExpr(`${startColL}${pRow}`, String(lag), holidayRange, workDays)
+              );
+            } else if (dep.type === "FF") {
+              depExprs.push(
+                workdayExpr(
+                  `${endColL}${pRow}`,
+                  `-(MAX(1,${hkColL}${rNum})-1)`,
+                  holidayRange,
+                  workDays
+                )
+              );
+            } else if (dep.type === "SF") {
+              depExprs.push(
+                workdayExpr(
+                  `${startColL}${pRow}`,
+                  `-(MAX(1,${hkColL}${rNum})-1)`,
+                  holidayRange,
+                  workDays
+                )
+              );
+            }
+          }
 
-        metaCols.forEach((mc, idx) => {
-          const cell = r.getCell(idx + 1);
-          cell.value = colValues[mc.key] ?? "";
+          if (depExprs.length === 1) {
+            startFormula = depExprs[0];
+          } else if (depExprs.length > 1) {
+            startFormula = `MAX(${depExprs.join(",")})`;
+          } else if (prevTaskMeta) {
+            // Sequential cascade: keep relative working-day offset from previous task above
+            if (item.bd.sd.getTime() > prevTaskMeta.ed.getTime()) {
+              const gap = Math.max(
+                1,
+                workingDaySteps(prevTaskMeta.ed, item.bd.sd, workDaysSet, holidaySet)
+              );
+              startFormula = workdayExpr(
+                `${endColL}${prevTaskMeta.rowNum}`,
+                String(gap),
+                holidayRange,
+                workDays
+              );
+            } else if (item.bd.sd.getTime() >= prevTaskMeta.sd.getTime()) {
+              const lag = workingDaySteps(
+                prevTaskMeta.sd,
+                item.bd.sd,
+                workDaysSet,
+                holidaySet
+              );
+              startFormula =
+                lag === 0
+                  ? `${startColL}${prevTaskMeta.rowNum}`
+                  : workdayExpr(
+                      `${startColL}${prevTaskMeta.rowNum}`,
+                      String(lag),
+                      holidayRange,
+                      workDays
+                    );
+            }
+          }
+        }
+
+        metaCols.forEach((mc, cIdx) => {
+          const cell = r.getCell(cIdx + 1);
           cell.border = THIN_BORDER;
           cell.alignment = {
             vertical: "middle",
             horizontal:
               mc.key === "task" || mc.key === "deps" ? "left" : "center",
           };
+
+          if (mc.key === "task") {
+            cell.value = `  ${item.ms ? "★ " : ""}${item.row.name}`;
+          } else if (mc.key === "owner") {
+            cell.value = item.row.owner || "";
+          } else if (mc.key === "start") {
+            if (item.bd) {
+              cell.value = startFormula
+                ? { formula: startFormula, result: toExcelDate(item.bd.sd) }
+                : toExcelDate(item.bd.sd);
+              cell.numFmt = "yyyy-mm-dd";
+            } else {
+              cell.value = "";
+            }
+            // Enforce workday-only input (rejects weekends & 2026–2027 national holidays)
+            cell.dataValidation = {
+              type: "custom",
+              allowBlank: true,
+              formulae: [
+                `${networkdaysExpr(`${startColL}${rNum}`, `${startColL}${rNum}`, holidayRange, workDays)}=1`,
+              ],
+              showErrorMessage: true,
+              errorStyle: "stop",
+              errorTitle:
+                lang === "en" ? "Non-Working Day" : "Bukan Hari Kerja",
+              error:
+                lang === "en"
+                  ? "Please enter a valid working day (excludes weekends and 2026–2027 national holidays)."
+                  : "Tanggal jatuh pada akhir pekan atau hari libur nasional 2026–2027. Silakan pilih hari kerja.",
+            };
+          } else if (mc.key === "end") {
+            if (item.bd) {
+              cell.value = {
+                formula: `IF(ISNUMBER(${startColL}${rNum}),${workdayExpr(`${startColL}${rNum}-1`, `MAX(1,${hkColL}${rNum})`, holidayRange, workDays)},"")`,
+                result: toExcelDate(item.bd.ed),
+              };
+              cell.numFmt = "yyyy-mm-dd";
+            } else {
+              cell.value = "";
+            }
+          } else if (mc.key === "hk") {
+            cell.value = hkVal;
+            cell.numFmt = "0";
+          } else if (mc.key === "prog") {
+            cell.value = (item.prog || 0) / 100;
+            cell.numFmt = "0%";
+          } else if (mc.key === "status") {
+            cell.value = statusLabel;
+          } else if (mc.key === "deps") {
+            cell.value = depsStr;
+          }
 
           if (mc.key === "status") {
             cell.fill = {
@@ -385,29 +761,32 @@ export async function exportProjectToXlsx(
           }
         });
 
-        const taskRange = colCoveredRange(item.u0, item.u1, model.cols.length);
+        // Base Gantt grid cells (light holiday/weekend tint only; Conditional Formatting paints active bars live)
         for (let i = 0; i < model.cols.length; i++) {
           const col = model.cols[i];
-          const cell = r.getCell(metaCount + i + 1);
-          const inRange = taskRange && i >= taskRange[0] && i <= taskRange[1];
+          const gridColNum = metaCount + i + 1;
+          const gridColL = colLetter(gridColNum);
+          const cell = r.getCell(gridColNum);
 
-          if (inRange) {
-            cell.fill = {
-              type: "pattern",
-              pattern: "solid",
-              fgColor: { argb: item.ms ? "FFF59E0B" : barArgb },
+          if (item.ms) {
+            const isStartCol =
+              item.bd != null &&
+              item.bd.sd.getTime() >= col.ds.getTime() &&
+              item.bd.sd.getTime() <= col.de.getTime();
+            cell.value = {
+              formula: `IF(AND(ISNUMBER($${startColL}${rNum}),$${startColL}${rNum}>=${gridColL}$3,$${startColL}${rNum}<=${gridColL}$4),"★","")`,
+              result: isStartCol ? "★" : "",
             };
-            if (item.ms && i === taskRange[0]) {
-              cell.value = "★";
-              cell.font = {
-                name: "Calibri",
-                size: 10,
-                bold: true,
-                color: { argb: "FFFFFFFF" },
-              };
-              cell.alignment = { vertical: "middle", horizontal: "center" };
-            }
-          } else if (col.hasHoliday) {
+            cell.alignment = { vertical: "middle", horizontal: "center" };
+            cell.font = {
+              name: "Calibri",
+              size: 10,
+              bold: true,
+              color: { argb: "FFFFFFFF" },
+            };
+          }
+
+          if (col.hasHoliday) {
             cell.fill = {
               type: "pattern",
               pattern: "solid",
@@ -423,29 +802,186 @@ export async function exportProjectToXlsx(
           cell.border = THIN_BORDER;
         }
 
-        // Collect row for the consolidated Excel Table sheet
+        if (item.bd) {
+          prevTaskMeta = { rowNum: rNum, sd: item.bd.sd, ed: item.bd.ed };
+        }
+
         allTableRows.push([
           page.name,
           item.group?.row.name || "",
           item.row.name,
           item.row.owner || "",
           item.bd ? formatRangeLabel(item.bd, lang) : "",
-          item.bd ? fmtISO(item.bd.sd) : "",
-          item.bd ? fmtISO(item.bd.ed) : "",
-          item.hk,
+          item.bd ? toExcelDate(item.bd.sd) : "",
+          item.bd ? toExcelDate(item.bd.ed) : "",
+          hkVal,
           item.prog,
           statusLabel,
           item.ms ? (lang === "en" ? "Yes" : "Ya") : "",
           depsStr,
-          item.baseBd ? fmtISO(item.baseBd.ed) : "",
+          item.baseBd ? toExcelDate(item.baseBd.ed) : "",
         ]);
       }
+    });
 
-      rowCursor++;
+    // Dynamic Conditional Formatting for Gantt Grid (bars automatically move/resize when Start or End changes!)
+    const lastDataRow = firstDataRow + model.items.length - 1;
+    if (model.items.length > 0 && model.cols.length > 0) {
+      const firstGridL = colLetter(metaCount + 1);
+      const lastGridL = colLetter(totalCols);
+      const gridRef = `${firstGridL}${firstDataRow}:${lastGridL}${lastDataRow}`;
+      const overlap = `AND(ISNUMBER($${startColL}${firstDataRow}),ISNUMBER($${endColL}${firstDataRow}),$${startColL}${firstDataRow}<=${firstGridL}$4,$${endColL}${firstDataRow}>=${firstGridL}$3)`;
+
+      const cfRules: ExcelJS.ConditionalFormattingRule[] = [
+        // 1. Milestone bar (gold)
+        {
+          type: "expression",
+          priority: 1,
+          formulae: [
+            `AND(${overlap},LEFT(TRIM($A${firstDataRow}),1)="★")`,
+          ],
+          style: {
+            fill: {
+              type: "pattern",
+              pattern: "solid",
+              fgColor: { argb: "FFF59E0B" },
+              bgColor: { argb: "FFF59E0B" },
+            },
+            font: { color: { argb: "FFFFFFFF" }, bold: true },
+          },
+        },
+      ];
+
+      if (statusColL) {
+        const doneLabel = translate(lang, "st.done.label");
+        const inProgLabel = translate(lang, "st.inprogress.label");
+        const atRiskLabel = translate(lang, "st.atrisk.label");
+        const notStartedLabel = translate(lang, "st.notstarted.label");
+
+        cfRules.push(
+          // 2. Done / On-track (green)
+          {
+            type: "expression",
+            priority: 2,
+            formulae: [
+              `AND(${overlap},$${statusColL}${firstDataRow}="${doneLabel}")`,
+            ],
+            style: {
+              fill: {
+                type: "pattern",
+                pattern: "solid",
+                fgColor: { argb: `FF${STATUS_STYLE.done.bar}` },
+                bgColor: { argb: `FF${STATUS_STYLE.done.bar}` },
+              },
+            },
+          },
+          // 3. In Progress (blue)
+          {
+            type: "expression",
+            priority: 3,
+            formulae: [
+              `AND(${overlap},$${statusColL}${firstDataRow}="${inProgLabel}")`,
+            ],
+            style: {
+              fill: {
+                type: "pattern",
+                pattern: "solid",
+                fgColor: { argb: `FF${STATUS_STYLE.inprogress.bar}` },
+                bgColor: { argb: `FF${STATUS_STYLE.inprogress.bar}` },
+              },
+            },
+          },
+          // 4. At Risk (red)
+          {
+            type: "expression",
+            priority: 4,
+            formulae: [
+              `AND(${overlap},$${statusColL}${firstDataRow}="${atRiskLabel}")`,
+            ],
+            style: {
+              fill: {
+                type: "pattern",
+                pattern: "solid",
+                fgColor: { argb: `FF${STATUS_STYLE.atrisk.bar}` },
+                bgColor: { argb: `FF${STATUS_STYLE.atrisk.bar}` },
+              },
+            },
+          },
+          // 5. Not Started (slate)
+          {
+            type: "expression",
+            priority: 5,
+            formulae: [
+              `AND(${overlap},$${statusColL}${firstDataRow}="${notStartedLabel}")`,
+            ],
+            style: {
+              fill: {
+                type: "pattern",
+                pattern: "solid",
+                fgColor: { argb: `FF${STATUS_STYLE.notstarted.bar}` },
+                bgColor: { argb: `FF${STATUS_STYLE.notstarted.bar}` },
+              },
+            },
+          },
+          // 6. Group rollup bar (status cell is blank on group rows)
+          {
+            type: "expression",
+            priority: 6,
+            formulae: [
+              `AND(${overlap},$${statusColL}${firstDataRow}="")`,
+            ],
+            style: {
+              fill: {
+                type: "pattern",
+                pattern: "solid",
+                fgColor: { argb: "FFCBD5E1" },
+                bgColor: { argb: "FFCBD5E1" },
+              },
+            },
+          }
+        );
+      } else {
+        // Fallback when Status column is hidden: default blue bar for tasks / slate for groups
+        cfRules.push(
+          {
+            type: "expression",
+            priority: 2,
+            formulae: [
+              `AND(${overlap},LEFT($A${firstDataRow},2)="  ")`,
+            ],
+            style: {
+              fill: {
+                type: "pattern",
+                pattern: "solid",
+                fgColor: { argb: `FF${STATUS_STYLE.inprogress.bar}` },
+                bgColor: { argb: `FF${STATUS_STYLE.inprogress.bar}` },
+              },
+            },
+          },
+          {
+            type: "expression",
+            priority: 3,
+            formulae: [overlap],
+            style: {
+              fill: {
+                type: "pattern",
+                pattern: "solid",
+                fgColor: { argb: "FFCBD5E1" },
+                bgColor: { argb: "FFCBD5E1" },
+              },
+            },
+          }
+        );
+      }
+
+      ws.addConditionalFormatting({
+        ref: gridRef,
+        rules: cfRules,
+      });
     }
   }
 
-  // Consolidated native Excel Table sheet (for filtering / sorting / pivot)
+  // 3. Consolidated native Excel Table sheet (for filtering / sorting / pivot)
   const tableSheetName = uniqueSheetName(
     lang === "en" ? "Task Table" : "Data Tabel",
     usedNames
@@ -502,11 +1038,32 @@ export async function exportProjectToXlsx(
       columns: tableHeaders.map((name) => ({ name, filterButton: true })),
       rows: allTableRows,
     });
+    // Format date columns (F, G, M) as yyyy-mm-dd
+    for (let r = 2; r <= allTableRows.length + 1; r++) {
+      for (const colIdx of [6, 7, 13]) {
+        const cell = ts.getRow(r).getCell(colIdx);
+        if (cell.value instanceof Date) {
+          cell.numFmt = "yyyy-mm-dd";
+        }
+      }
+    }
   } else {
     const hdr = ts.addRow(tableHeaders);
     hdr.font = { bold: true };
   }
 
+  return workbook;
+}
+
+/**
+ * Exports selected pages to a dynamic, formula-driven Excel (.xlsx) workbook.
+ */
+export async function exportProjectToXlsx(
+  project: ProjectData,
+  opts: XlsxExportOptions,
+  fileName = "timeline.xlsx"
+): Promise<void> {
+  const workbook = buildProjectXlsxWorkbook(project, opts);
   const buffer = await workbook.xlsx.writeBuffer();
   const blob = new Blob([buffer], {
     type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
