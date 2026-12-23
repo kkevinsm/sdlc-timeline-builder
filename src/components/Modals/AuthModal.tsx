@@ -1,7 +1,8 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import { Icon } from "@/components/IconSprite";
+import { TurnstileWidget } from "@/components/TurnstileWidget";
 import { authClient, fetchHealthStatus } from "@/lib/authClient";
 import { useTimeline } from "@/store/useTimelineStore";
 
@@ -14,13 +15,39 @@ export function AuthModal({ blocking = false }: { blocking?: boolean }) {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [googleEnabled, setGoogleEnabled] = useState<boolean | null>(null);
+  const [turnstileEnabled, setTurnstileEnabled] = useState(false);
+  const [turnstileSiteKey, setTurnstileSiteKey] = useState<string | null>(null);
+  const [turnstileToken, setTurnstileToken] = useState<string | null>(null);
+  const [turnstileResetKey, setTurnstileResetKey] = useState(0);
 
   useEffect(() => {
     if (!blocking && activeModal !== "auth") return;
-    fetchHealthStatus().then((h) => setGoogleEnabled(h.googleEnabled));
+    fetchHealthStatus().then((h) => {
+      setGoogleEnabled(h.googleEnabled);
+      setTurnstileEnabled(h.turnstileEnabled);
+      setTurnstileSiteKey(h.turnstileSiteKey);
+    });
   }, [activeModal, blocking]);
 
+  const resetTurnstile = useCallback(() => {
+    setTurnstileToken(null);
+    setTurnstileResetKey((k) => k + 1);
+  }, []);
+
   if (!blocking && activeModal !== "auth") return null;
+
+  const ensureTurnstileToken = (): Record<string, string> | null => {
+    if (!turnstileEnabled) return {};
+    if (!turnstileToken) {
+      setError(
+        lang === "en"
+          ? "Please complete the security verification (Cloudflare Turnstile) first."
+          : "Silakan selesaikan verifikasi keamanan (Cloudflare Turnstile) terlebih dahulu."
+      );
+      return null;
+    }
+    return { "x-turnstile-token": turnstileToken };
+  };
 
   const handleGoogleSignIn = async () => {
     if (googleEnabled === false) {
@@ -31,37 +58,49 @@ export function AuthModal({ blocking = false }: { blocking?: boolean }) {
       );
       return;
     }
+    const headers = ensureTurnstileToken();
+    if (!headers) return;
     setError(null);
     setBusy(true);
     try {
-      await authClient.signIn.social({
-        provider: "google",
-        callbackURL: "/",
-        errorCallbackURL: "/",
-      });
+      await authClient.signIn.social(
+        {
+          provider: "google",
+          callbackURL: "/",
+          errorCallbackURL: "/",
+        },
+        { headers }
+      );
     } catch {
       setError(
         lang === "en"
           ? "Google sign-in failed."
           : "Gagal masuk dengan Google."
       );
+      resetTurnstile();
       setBusy(false);
     }
   };
 
   const handleEmailSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    const headers = ensureTurnstileToken();
+    if (!headers) return;
     setError(null);
     setBusy(true);
     try {
       if (mode === "signup") {
-        const res = await authClient.signUp.email({
-          email: email.trim(),
-          password,
-          name: name.trim() || email.split("@")[0],
-        });
+        const res = await authClient.signUp.email(
+          {
+            email: email.trim(),
+            password,
+            name: name.trim() || email.split("@")[0],
+          },
+          { headers }
+        );
         if (res.error) {
           setError(res.error.message || "Gagal mendaftar.");
+          resetTurnstile();
           return;
         }
         showNotice(
@@ -71,12 +110,16 @@ export function AuthModal({ blocking = false }: { blocking?: boolean }) {
         );
         closeModal();
       } else {
-        const res = await authClient.signIn.email({
-          email: email.trim(),
-          password,
-        });
+        const res = await authClient.signIn.email(
+          {
+            email: email.trim(),
+            password,
+          },
+          { headers }
+        );
         if (res.error) {
           setError(res.error.message || "Email atau password salah.");
+          resetTurnstile();
           return;
         }
         showNotice(lang === "en" ? "Signed in!" : "Berhasil masuk!");
@@ -88,6 +131,7 @@ export function AuthModal({ blocking = false }: { blocking?: boolean }) {
           ? "Authentication request failed."
           : "Gagal menghubungi server autentikasi."
       );
+      resetTurnstile();
     } finally {
       setBusy(false);
     }
@@ -198,12 +242,32 @@ export function AuthModal({ blocking = false }: { blocking?: boolean }) {
             </div>
           )}
 
+          {turnstileEnabled && turnstileSiteKey && (
+            <TurnstileWidget
+              siteKey={turnstileSiteKey}
+              lang={lang}
+              resetKey={turnstileResetKey}
+              onVerify={(token) => {
+                setTurnstileToken(token);
+                setError(null);
+              }}
+              onExpire={() => setTurnstileToken(null)}
+              onError={() =>
+                setError(
+                  lang === "en"
+                    ? "Security verification failed to load. Please refresh or retry."
+                    : "Gagal memuat verifikasi keamanan. Silakan muat ulang atau coba lagi."
+                )
+              }
+            />
+          )}
+
           {/* Google OAuth Button */}
           <button
             type="button"
-            disabled={busy}
+            disabled={busy || (turnstileEnabled && !turnstileToken)}
             onClick={handleGoogleSignIn}
-            className="h-11 px-4 rounded-xl border border-[#D3DCD6] bg-white hover:bg-[#F7FAF8] font-bold text-[13px] text-[var(--ink)] flex items-center justify-center gap-2.5 shadow-sm transition-colors"
+            className="h-11 px-4 rounded-xl border border-[#D3DCD6] bg-white hover:bg-[#F7FAF8] disabled:opacity-60 font-bold text-[13px] text-[var(--ink)] flex items-center justify-center gap-2.5 shadow-sm transition-colors"
           >
             <Icon name="google" />
             <span>
@@ -265,8 +329,8 @@ export function AuthModal({ blocking = false }: { blocking?: boolean }) {
 
             <button
               type="submit"
-              disabled={busy}
-              className="btn primary w-full h-10 mt-1 text-[13.5px]"
+              disabled={busy || (turnstileEnabled && !turnstileToken)}
+              className="btn primary w-full h-10 mt-1 text-[13.5px] disabled:opacity-60"
             >
               {busy
                 ? lang === "en"

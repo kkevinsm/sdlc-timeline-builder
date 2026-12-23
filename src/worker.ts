@@ -55,6 +55,8 @@ export interface Env {
   BETTER_AUTH_URL?: string;
   GOOGLE_CLIENT_ID?: string;
   GOOGLE_CLIENT_SECRET?: string;
+  TURNSTILE_SITE_KEY?: string;
+  TURNSTILE_SECRET_KEY?: string;
 }
 
 type MemberRole = "owner" | "editor" | "viewer";
@@ -62,6 +64,41 @@ type MemberRole = "owner" | "editor" | "viewer";
 const JSON_HEADERS = {
   "content-type": "application/json; charset=utf-8",
 };
+
+const TURNSTILE_PROTECTED_AUTH_PATHS = new Set([
+  "/api/auth/sign-in/email",
+  "/api/auth/sign-up/email",
+  "/api/auth/sign-in/social",
+]);
+
+async function verifyTurnstileToken(
+  secret: string,
+  token: string,
+  remoteIp: string | null
+): Promise<{ success: boolean; errorCodes?: string[] }> {
+  const form = new URLSearchParams();
+  form.set("secret", secret);
+  form.set("response", token);
+  if (remoteIp) form.set("remoteip", remoteIp);
+
+  const res = await fetch(
+    "https://challenges.cloudflare.com/turnstile/v0/siteverify",
+    {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: form.toString(),
+    }
+  );
+  if (!res.ok) return { success: false, errorCodes: [`http-${res.status}`] };
+  const data = (await res.json()) as {
+    success?: boolean;
+    "error-codes"?: string[];
+  };
+  return {
+    success: Boolean(data.success),
+    errorCodes: data["error-codes"],
+  };
+}
 
 function jsonRes(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: JSON_HEADERS });
@@ -630,6 +667,10 @@ const worker = {
     }
 
     if (url.pathname === "/api/health") {
+      const turnstileSiteKey = env.TURNSTILE_SITE_KEY?.trim() || null;
+      const turnstileEnabled = Boolean(
+        turnstileSiteKey && env.TURNSTILE_SECRET_KEY?.trim()
+      );
       return jsonRes({
         ok: true,
         worker: "sdlc-timeline-builder",
@@ -638,10 +679,45 @@ const worker = {
         googleEnabled: Boolean(
           env.GOOGLE_CLIENT_ID?.trim() && env.GOOGLE_CLIENT_SECRET?.trim()
         ),
+        turnstileEnabled,
+        turnstileSiteKey: turnstileEnabled ? turnstileSiteKey : null,
       });
     }
 
     if (url.pathname.startsWith("/api/auth")) {
+      const turnstileSecret = env.TURNSTILE_SECRET_KEY?.trim();
+      const turnstileSiteKey = env.TURNSTILE_SITE_KEY?.trim();
+      if (
+        turnstileSecret &&
+        turnstileSiteKey &&
+        request.method === "POST" &&
+        TURNSTILE_PROTECTED_AUTH_PATHS.has(url.pathname)
+      ) {
+        const token = request.headers.get("x-turnstile-token")?.trim() || "";
+        if (!token) {
+          return jsonRes(
+            {
+              message:
+                "Verifikasi keamanan (Cloudflare Turnstile) diperlukan.",
+            },
+            400
+          );
+        }
+        const check = await verifyTurnstileToken(
+          turnstileSecret,
+          token,
+          request.headers.get("CF-Connecting-IP")
+        );
+        if (!check.success) {
+          return jsonRes(
+            {
+              message:
+                "Verifikasi keamanan gagal atau kedaluwarsa. Silakan coba lagi.",
+            },
+            403
+          );
+        }
+      }
       const auth = createAuth(env, url.origin);
       return auth.handler(request);
     }

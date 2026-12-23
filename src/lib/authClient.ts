@@ -73,16 +73,32 @@ export interface WorkspaceDetail {
   invites: WorkspaceInvite[];
 }
 
-export async function fetchHealthStatus(): Promise<{
+export interface HealthStatus {
   ok: boolean;
   googleEnabled: boolean;
-}> {
+  turnstileEnabled: boolean;
+  turnstileSiteKey: string | null;
+}
+
+export async function fetchHealthStatus(): Promise<HealthStatus> {
+  const fallback: HealthStatus = {
+    ok: false,
+    googleEnabled: false,
+    turnstileEnabled: false,
+    turnstileSiteKey: null,
+  };
   try {
     const res = await fetch("/api/health");
-    if (!res.ok) return { ok: false, googleEnabled: false };
-    return (await res.json()) as { ok: false; googleEnabled: boolean };
+    if (!res.ok) return fallback;
+    const data = (await res.json()) as Partial<HealthStatus>;
+    return {
+      ok: Boolean(data.ok),
+      googleEnabled: Boolean(data.googleEnabled),
+      turnstileEnabled: Boolean(data.turnstileEnabled && data.turnstileSiteKey),
+      turnstileSiteKey: data.turnstileSiteKey || null,
+    };
   } catch {
-    return { ok: false, googleEnabled: false };
+    return fallback;
   }
 }
 
